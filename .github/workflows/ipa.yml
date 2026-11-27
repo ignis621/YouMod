@@ -312,7 +312,71 @@ jobs:
         run: |
           cd YTUHD
           brew install meson ninja
-          make libvpx dav1d
+
+          # YTUHD's vendor/build_libvpx.sh and build_dav1d.sh assume macOS
+          # (xcrun, xcodebuild, sysctl). Provide Linux stand-ins that point at
+          # the Theos iOS toolchain + SDK, used only while building the libs.
+          TC="$THEOS/toolchain/linux/iphone/bin"
+          SDK="$(ls -d "$THEOS"/sdks/iPhoneOS*.sdk | sort -V | tail -n1)"
+          SDK_VER="$(basename "$SDK" .sdk | sed 's/^iPhoneOS//')"
+          SHIM="$RUNNER_TEMP/macshim"
+          mkdir -p "$SHIM"
+          echo "Using SDK $SDK (version ${SDK_VER:-unknown})"
+
+          # clang/clang++ wrappers: target iOS arm64, link with ld64 from Theos
+          for c in clang clang++; do
+            cat > "$SHIM/$c" <<EOF
+          #!/bin/bash
+          args=(-target arm64-apple-ios11.0)
+          case " \$* " in
+            *" -c "*|*" -E "*|*" -S "*|*" -M "*|*" -MM "*) ;;
+            *) args+=(-fuse-ld="$TC/ld") ;;
+          esac
+          exec "$TC/$c" "\${args[@]}" "\$@"
+          EOF
+          done
+
+          # Binutils-style tools from the Theos iOS toolchain
+          for t in ar ranlib strip nm as libtool lipo; do
+            ln -sf "$TC/$t" "$SHIM/$t"
+          done
+
+          # xcrun: --sdk X, --show-sdk-path, --show-sdk-version, --find TOOL
+          cat > "$SHIM/xcrun" <<EOF
+          #!/bin/bash
+          while [ \$# -gt 0 ]; do
+            case "\$1" in
+              --sdk|-sdk) shift ;;
+              --show-sdk-path) echo "$SDK"; exit 0 ;;
+              --show-sdk-version) echo "${SDK_VER:-16.5}"; exit 0 ;;
+              --find|-f) shift; echo "$SHIM/\$1"; exit 0 ;;
+              *) exec "$SHIM/\$1" "\${@:2}" ;;
+            esac
+            shift
+          done
+          EOF
+
+          # xcodebuild: report Xcode 16 (>= 16 also skips -fembed-bitcode in libvpx)
+          cat > "$SHIM/xcodebuild" <<EOF
+          #!/bin/bash
+          case " \$* " in
+            *" Path "*) echo "$SDK" ;;
+            *) printf 'Xcode 16.0\nBuild version 16A242d\n' ;;
+          esac
+          EOF
+
+          # sysctl -n hw.ncpu
+          cat > "$SHIM/sysctl" <<'EOF'
+          #!/bin/bash
+          if [ "$*" = "-n hw.ncpu" ]; then nproc; else exec /usr/sbin/sysctl "$@"; fi
+          EOF
+
+          chmod +x "$SHIM"/clang "$SHIM"/clang++ "$SHIM"/xcrun "$SHIM"/xcodebuild "$SHIM"/sysctl
+
+          # Build the decoder libs with the shims first in PATH (subshell, so
+          # the Theos build below uses its normal toolchain lookup)
+          ( export PATH="$SHIM:$PATH"; make libvpx dav1d )
+
           make clean package DEBUG=0 FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=rootless SIDELOAD=1
           mv packages/*.deb ${{ github.workspace }}/ytuhd.deb
 
